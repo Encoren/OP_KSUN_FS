@@ -1044,18 +1044,35 @@ runs:
         fi
         KSU_REPO_DIR=$(git -C "$KSU_KERNEL_DIR" rev-parse --show-toplevel)
         echo "SukiSU Ultra repo: $KSU_REPO_DIR"
+        # setup.sh's clone is shallow/partial: a pinned SHA cannot be checked out there
+        # ("unable to read tree") and it silently stays on the default branch.
+        # Replace it with a full clone at the same path (the drivers/kernelsu symlink keeps working).
+        echo "Re-cloning SukiSU Ultra with full history..."
+        cd "$KERNEL_PLATFORM_FOLDER"
+        rm -rf "$KSU_REPO_DIR"
+        cloned=false
+        for attempt in 1 2 3; do
+          if git clone --quiet "https://github.com/SukiSU-Ultra/SukiSU-Ultra" "$KSU_REPO_DIR"; then
+            cloned=true; break
+          fi
+          echo "::warning::git clone failed (attempt $attempt/3), retrying..."
+          rm -rf "$KSU_REPO_DIR"; sleep 5
+        done
+        if [ "$cloned" != "true" ]; then
+          echo "::error::Failed to clone SukiSU Ultra"
+          exit 1
+        fi
         cd "$KSU_REPO_DIR"
-
-        # setup.sh clones shallowly, so a pinned commit SHA cannot be checked out there
-        # (it silently stays on the default branch). Fetch full history and check out the ref ourselves.
-        git fetch --unshallow --tags origin 2>/dev/null || git fetch --tags origin 2>/dev/null || true
-        git fetch origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null || true
-        if ! git checkout -f "$KSU_INPUT"; then
-          echo "::error::Cannot check out SukiSU Ultra ref '$KSU_INPUT'"
+        if ! git checkout -q -f "$KSU_INPUT"; then
+          echo "::error::Cannot check out SukiSU Ultra ref '$KSU_INPUT'. Branches: $(git branch -r | tr -d ' ' | tr '\n' ' ')"
           exit 1
         fi
         if [ -f .gitmodules ]; then
           git submodule update --init --recursive 2>/dev/null || true
+        fi
+        if [ ! -d "$KSU_REPO_DIR/kernel" ]; then
+          echo "::error::SukiSU Ultra clone has no kernel/ directory (ref: $KSU_INPUT)"
+          exit 1
         fi
 
         # Verify we really got SukiSU (and the requested ref)
