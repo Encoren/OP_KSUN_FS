@@ -1049,7 +1049,12 @@ runs:
         # Replace it with a full clone at the same path (the drivers/kernelsu symlink keeps working).
         echo "Re-cloning SukiSU Ultra with full history..."
         cd "$KERNEL_PLATFORM_FOLDER"
-        rm -rf "$KSU_REPO_DIR"
+        # Background `git gc` from setup.sh can make `rm -rf` fail ("Directory not empty"):
+        # move the old clone away instead of deleting it in place.
+        trash="${RUNNER_TEMP:-/tmp}/ksu-old-$$"
+        mv "$KSU_REPO_DIR" "$trash" 2>/dev/null || rm -rf "$KSU_REPO_DIR" 2>/dev/null || true
+        rm -rf "$trash" 2>/dev/null || true
+        [ -e "$KSU_REPO_DIR" ] && { echo "::error::Cannot remove old SukiSU clone $KSU_REPO_DIR"; exit 1; }
         cloned=false
         for attempt in 1 2 3; do
           if git clone --quiet "https://github.com/SukiSU-Ultra/SukiSU-Ultra" "$KSU_REPO_DIR"; then
@@ -1451,6 +1456,14 @@ runs:
         python3 "$COMPAT_PY" --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
 
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
+
+        # Some SUSFS commits use `p` in scripts/kallsyms.c without declaring it (HOSTCC error:
+        # "use of undeclared identifier 'p'"). Declare it in the loop; harmless if it is already declared.
+        KALLSYMS_C="$COMMON_KERNEL_FOLDER/scripts/kallsyms.c"
+        if [ -f "$KALLSYMS_C" ] && grep -q 'for (p = ksu_susfs_prefixes;' "$KALLSYMS_C"; then
+          sed -i 's/for (p = ksu_susfs_prefixes;/for (const char * const *p = ksu_susfs_prefixes;/' "$KALLSYMS_C"
+          echo "🔧 Fixed undeclared 'p' in scripts/kallsyms.c (SUSFS hide-symbols hunk)"
+        fi
 
         echo "✅ SUSFS patches applied"
         
