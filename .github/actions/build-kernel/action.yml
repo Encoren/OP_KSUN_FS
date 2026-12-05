@@ -1080,6 +1080,75 @@ runs:
           exit 1
         fi
 
+        # Volume-key safe mode: behave like upstream KernelSU.
+        # In this in-tree (manual hook) build the volume-key counter never stops, so three volume
+        # presses in the running system put the manager into safe mode. The patch below stops the
+        # detection once boot has completed (on_boot_completed), exactly like KernelSU's input hook.
+        python3 - << 'PYEOF'
+        import re, pathlib
+
+        # Make the volume-key safe mode work like in upstream KernelSU:
+        # detection is active only during boot and is switched off once boot has completed.
+        root = pathlib.Path("kernel")
+        FLAG = "ksu_safemode_input_done"
+        sources = {f: f.read_text(errors="ignore") for f in sorted(root.rglob("*.c"))}
+
+        if any(FLAG in t for t in sources.values()):
+            print("safe-mode boot gate already applied")
+            raise SystemExit(0)
+
+        def add_after_first_include(t, text):
+            m = re.search(r"^#include .*$", t, re.M)
+            return t[:m.end()] + "\n" + text + t[m.end():] if m else text + t
+
+        # 1) input handler: stop counting volume keys once boot is done
+        handler = None
+        for f, t in sources.items():
+            if "volume keys pressed max times" not in t:
+                continue
+            m = re.search(r"(\bksu_handle_input_handle_event\s*\([^;{)]*\)\s*\{)", t)
+            if m:
+                handler = (f, t, m)
+                break
+        if handler is None:
+            print("::warning::Volume-key safe mode handler not found: safe mode left unchanged")
+            raise SystemExit(0)
+
+        hf, ht, hm = handler
+        gate = ("\n\t/* patched: like KernelSU, volume-key safe mode works only until boot completes */"
+                f"\n\tif ({FLAG})\n\t\treturn 0;")
+        ht = ht[:hm.end()] + gate + ht[hm.end():]
+        ht = add_after_first_include(ht, f"bool {FLAG};\n")
+        sources[hf] = ht
+
+        # 2) set the flag when boot completes (where "on_boot_completed!" is logged)
+        done = False
+        for f, t in sources.items():
+            m = re.search(r'pr_info\(\s*"on_boot_completed!\\n"\s*\)\s*;', t)
+            if not m:
+                continue
+            t = t[:m.end()] + f"\n\t{FLAG} = true;" + t[m.end():]
+            if f != hf:
+                t = add_after_first_include(t, f"extern bool {FLAG};\n")
+            sources[f] = t
+            done = True
+            print(f"boot-complete hook set in {f}")
+            break
+
+        if not done:
+            # fallback: time window, so the counter can never stay active forever
+            ht = sources[hf]
+            ht = ht.replace(f"\tif ({FLAG})\n\t\treturn 0;",
+                            f"\tif ({FLAG} || ktime_get_boottime_seconds() > 120)\n\t\treturn 0;", 1)
+            ht = add_after_first_include(ht, "#include <linux/timekeeping.h>\n")
+            sources[hf] = ht
+            print("::warning::on_boot_completed hook not found: using 120 s boot window instead")
+
+        for f, t in sources.items():
+            f.write_text(t)
+        print(f"patched safe-mode handler in {hf}")
+        PYEOF
+
         # Verify we really got SukiSU (and the requested ref)
         if ! git remote get-url origin | grep -qi "SukiSU"; then
           echo "::error::Cloned repository is not SukiSU Ultra: $(git remote get-url origin)"
