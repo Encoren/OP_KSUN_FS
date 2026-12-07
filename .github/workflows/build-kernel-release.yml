@@ -104,12 +104,12 @@ on:
           - android16-6.12
         default: All
       ksu_options:
-        description: 'SukiSU Ultra build json. Leave EMPTY for auto (latest commit of the "builtin" branch). Optional pin: [{"type":"sukisu","hash":"<branch|tag|sha>"}]'
+        description: 'FinaSU build json. Leave EMPTY for auto (latest FinaSU release). Optional pin: [{"type":"finasu","hash":"<branch|tag|sha>"}]'
         required: false
         type: string
         default: ''
       ksu_mode:
-        description: 'KernelSU Integration Mode (builtin = In-tree SukiSU Ultra with auto-latest SUSFS [Recommended], lkm = Modular LKM)'
+        description: 'KernelSU Integration Mode (builtin = In-tree FinaSU with auto-latest SUSFS [Recommended], lkm = Modular LKM)'
         required: true
         type: choice
         options:
@@ -199,6 +199,7 @@ jobs:
       susfs_hash_android15_6_6:  ${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}
       susfs_hash_android16_6_12: ${{ steps.set-matrix.outputs.susfs_hash_android16_6_12 }}
       ksu_resolved_hash:    ${{ steps.set-matrix.outputs.ksu_resolved_hash }}
+      ksu_resolved_ref:     ${{ steps.set-matrix.outputs.ksu_resolved_ref }}
       ksu_options_normalized: ${{ steps.set-matrix.outputs.ksu_options_normalized }}
       susfs_base_version: ${{ steps.set-matrix.outputs.susfs_base_version }}
     env:
@@ -222,12 +223,12 @@ jobs:
           
           input="${{ github.event.inputs.op_model }}"
           ksu_options_raw="$KSU_OPTIONS_INPUT"
-          # Empty / "auto" -> latest SukiSU Ultra (builtin branch HEAD)
+          # Empty / "auto" -> latest FinaSU release
           if [ -z "$(echo "$ksu_options_raw" | tr -d '[:space:]')" ] || [ "${ksu_options_raw,,}" = "auto" ] || [ "${ksu_options_raw,,}" = "latest" ]; then
-            echo "ℹ️  ksu_options is empty -> auto: latest SukiSU Ultra (builtin)"
-            ksu_options_raw='[{"type":"sukisu","hash":"builtin"}]'
+            echo "ℹ️  ksu_options is empty -> auto: latest FinaSU release"
+            ksu_options_raw='[{"type":"finasu","hash":"latest"}]'
           fi
-          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then (.type |= ascii_upcase) | (if .type != "SUKISU" then error("Unsupported type \(.type): only SUKISU is supported") else . end) | (if (.hash == null or .hash == "" or .hash == "latest") then .hash = "builtin" else . end) else error("No type found") end)' 2>&1); then
+          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then (.type |= ascii_upcase) | (if .type != "FINASU" then error("Unsupported type \(.type): only FINASU is supported") else . end) | (if (.hash == null or .hash == "" or .hash == "builtin") then .hash = "latest" else . end) else error("No type found") end)' 2>&1); then
             echo "::error::ksu_options validation failed: $ksu_options_normalized"
             exit 1
           fi
@@ -330,9 +331,27 @@ jobs:
           ksu_type=$(echo "$ksu_options_normalized" | jq -r '.[0].type')
           ksu_ref=$(echo "$ksu_options_normalized" | jq -r '.[0].hash')
           
-          # SukiSU Ultra (SukiSU Nova manager) upstream
-          KSU_REPO_OWNER="SukiSU-Ultra"
-          KSU_REPO_NAME="SukiSU-Ultra"
+          # FinaSU upstream
+          KSU_REPO_OWNER="LyraVoid"
+          KSU_REPO_NAME="FinaSU"
+
+          # "latest" -> newest FinaSU release tag (kernel and manager stay in sync); fall back to master
+          if [ "$ksu_ref" = "latest" ]; then
+            latest_tag=""
+            for attempt in 1 2 3; do
+              latest_tag=$(gh api "repos/${KSU_REPO_OWNER}/${KSU_REPO_NAME}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+              [ -n "$latest_tag" ] && break
+              sleep 5
+            done
+            if [ -n "$latest_tag" ]; then
+              ksu_ref="$latest_tag"
+              echo "  ✅ Latest FinaSU release: $ksu_ref"
+            else
+              echo "::warning::Could not read the latest FinaSU release, falling back to branch master"
+              ksu_ref="master"
+            fi
+          fi
+          echo "ksu_resolved_ref=$ksu_ref" >> "$GITHUB_OUTPUT"
           
           HEAD_REF="refs/heads/${ksu_ref}"
           TAG_REF="refs/tags/${ksu_ref}"
@@ -372,6 +391,11 @@ jobs:
           
           resolved_sha=$(echo "$RESULT" | jq -r '.data.repository | (.hb.t.o // .ht.t.o // .ho.o // "unknown")')
           
+          if [ "$resolved_sha" == "unknown" ]; then
+            # annotated tags are not Commit objects in GraphQL: dereference through the REST API
+            resolved_sha=$(gh api "repos/${KSU_REPO_OWNER}/${KSU_REPO_NAME}/commits/${ksu_ref}" --jq '.sha' 2>/dev/null || echo "unknown")
+          fi
+
           if [ "$resolved_sha" == "unknown" ]; then
             echo "::error::Ref/Hash '$ksu_ref' does not exist in $KSU_REPO_OWNER/$KSU_REPO_NAME"
             exit 1
@@ -481,11 +505,11 @@ jobs:
           ksu_ref="${{ fromJSON(steps.set-matrix.outputs.ksu_options_normalized)[0].hash }}"
           
           ksu_display=""
-          if [ "$ksu_type" = "SUKISU" ]; then
+          if [ "$ksu_type" = "FINASU" ]; then
             if [[ "$ksu_ref" =~ ^[0-9a-f]{40}$ ]]; then
-              ksu_display+="📌 SukiSU Ultra, \`$ksu_ref\`"
+              ksu_display+="📌 FinaSU, \`$ksu_ref\`"
             else
-              ksu_display+="🔄 SukiSU Ultra, \`$ksu_ref\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
+              ksu_display+="🔄 FinaSU, \`${{ steps.set-matrix.outputs.ksu_resolved_ref }}\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
             fi
           fi
           
@@ -538,7 +562,7 @@ jobs:
           done
           
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "> **💡 Note:** SukiSU and SUSFS commits are resolved to the latest available at run time, before builds start." >> $GITHUB_STEP_SUMMARY
+          echo "> **💡 Note:** FinaSU and SUSFS versions are resolved to the latest available at run time, before builds start." >> $GITHUB_STEP_SUMMARY
           
           # Add OOS restriction note for android-kernel filters
           if [[ "${{ inputs.op_model }}" == android*-*.* ]]; then
@@ -778,7 +802,7 @@ jobs:
       REPO_NAME: ${{ github.event.repository.name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SUSFS_BASE_VERSION: ${{ needs.set-op-model.outputs.susfs_base_version }}
-      RELEASE_NAME: 'OnePlus Kernels With SukiSU Ultra & SUSFS ${{ needs.set-op-model.outputs.susfs_base_version }}'
+      RELEASE_NAME: 'OnePlus Kernels With FinaSU & SUSFS ${{ needs.set-op-model.outputs.susfs_base_version }}'
     steps:
       - name: 📥 Checkout code
         uses: actions/checkout@v6
@@ -943,13 +967,13 @@ jobs:
           print("All artifacts downloaded successfully!", flush=True)
           PYEOF
 
-      - name: 📥 Download SukiSU Ultra Manager
+      - name: 📥 Download FinaSU Manager
         continue-on-error: true
         run: |
           mkdir -p ./downloaded-artifacts
-          gh release download --repo SukiSU-Ultra/SukiSU-Ultra \
+          gh release download --repo LyraVoid/FinaSU \
             --pattern '*.apk' --dir ./downloaded-artifacts --clobber \
-            || echo "::warning::Could not download SukiSU Ultra manager APK"
+            || echo "::warning::Could not download FinaSU manager APK"
 
       - name: 📋 List Downloaded Artifacts
         run: |
@@ -998,7 +1022,7 @@ jobs:
           done
           
           ksu_type="${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type }}"
-          ksu_ref="${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].hash }}"
+          ksu_ref="${{ needs.set-op-model.outputs.ksu_resolved_ref }}"
           ksu_resolved_hash="${{ needs.set-op-model.outputs.ksu_resolved_hash }}"
           
           OPTIMIZE_LEVEL="${{ inputs.optimize_level }}"
@@ -1027,7 +1051,7 @@ jobs:
 
           cat << EOF > release_notes.md
           <div align="center">
-            <img src="https://readme-typing-svg.herokuapp.com?font=Fira+Code&weight=500&size=20&duration=3000&pause=1000&color=00FF99&center=true&vCenter=true&width=600&lines=SukiSU+Ultra+%2B+SUSFS+Release;Built+for+OnePlus+GKI+devices;Version+${NEW_TAG};Maintained+by+sakfi" alt="Typing SVG" />
+            <img src="https://readme-typing-svg.herokuapp.com?font=Fira+Code&weight=500&size=20&duration=3000&pause=1000&color=00FF99&center=true&vCenter=true&width=600&lines=FinaSU+%2B+SUSFS+Release;Built+for+OnePlus+GKI+devices;Version+${NEW_TAG};Maintained+by+sakfi" alt="Typing SVG" />
           </div>
           
           <div align="center">
@@ -1112,8 +1136,8 @@ jobs:
           
           | Component | Version/Setting |
           |-----------|----------------|
-          | **SukiSU Ultra Branch** | \`${ksu_ref} (${ksu_resolved_hash:0:7})\` |
-          | **SukiSU Ultra Version** | \`$ksu_ver_global\` |
+          | **FinaSU Ref** | \`${ksu_ref} (${ksu_resolved_hash:0:7})\` |
+          | **FinaSU Version** | \`$ksu_ver_global\` |
           | **SUSFS Version** | \`$SUSFS_BASE_VERSION\` |
           | **Optimization Level** | \`$OPTIMIZE_LEVEL\` |
           | **MLGO** | \`$MLGO\` |
@@ -1138,7 +1162,7 @@ jobs:
           
           | 🏷️ Feature | 📝 Description |
           |:---|:---|
-          | 🔐 **SukiSU Ultra (Nova)** | Kernel-level root solution based on KernelSU (builtin) |
+          | 🔐 **FinaSU** | KernelSU-based root solution with built-in FolkZygisk, Sui and SUSFS support |
           | 🥷 **SUSFS** | Advanced root hiding with Magic Mount support |
           | 💻 **Droidspaces** | SYSVIPC support for multi-instance app environments |
           | 🔃 **NTSync** | Fast wine synchronization primitives for emulation |
@@ -1169,8 +1193,8 @@ jobs:
           ## 📱 Manager Applications
           
           ### Official Manager
-          - **SukiSU Nova Manager** (APK attached to this release when available)  
-            → [GitHub](https://github.com/SukiSU-Ultra/SukiSU-Ultra)
+          - **FinaSU Manager** (APK attached to this release when available)  
+            → [GitHub](https://github.com/LyraVoid/FinaSU)
           
           ### SusFS Module
           - **KSU SUSFS Module** (Required for SUSFS features)  
@@ -1196,7 +1220,7 @@ jobs:
           1. Download the appropriate ZIP for your device from the Assets below.
           2. Flash the ZIP file using [Kernel Flasher](https://github.com/fatalcoder524/KernelFlasher) or [Horizon Kernel Flasher](https://github.com/libxzr/HorizonKernelFlasher).
           3. Reboot system.
-          4. Install SukiSU Nova (SukiSU Ultra) Manager.
+          4. Install the FinaSU Manager.
           5. Install SUSFS module from manager.
           
           ---
@@ -1244,7 +1268,7 @@ jobs:
           |:---:|:---:|:---:|
           | **Original Repository** | fatalcoder524 | [![GitHub](https://img.shields.io/badge/GitHub-fatalcoder524-blue?style=flat-square&logo=github)](https://github.com/fatalcoder524) |
           | **KernelSU** | tiann | [![GitHub](https://img.shields.io/badge/GitHub-tiann-blue?style=flat-square&logo=github)](https://github.com/tiann/KernelSU) |
-          | **SukiSU Ultra** | SukiSU-Ultra team (ShirkNeko) | [![GitHub](https://img.shields.io/badge/GitHub-SukiSU--Ultra-blue?style=flat-square&logo=github)](https://github.com/SukiSU-Ultra/SukiSU-Ultra) |
+          | **FinaSU** | LyraVoid | [![GitHub](https://img.shields.io/badge/GitHub-FinaSU-blue?style=flat-square&logo=github)](https://github.com/LyraVoid/FinaSU) |
           | **SUSFS** | simonpunk | [![GitLab](https://img.shields.io/badge/GitLab-simonpunk-orange?style=flat-square&logo=gitlab)](https://gitlab.com/simonpunk/susfs4ksu.git) |
           | **SUSFS Module** | sidex15 | [![GitHub](https://img.shields.io/badge/GitHub-sidex15-blue?style=flat-square&logo=github)](https://github.com/sidex15) |
           | **Optimization Patches** | backslashxx | [![GitHub](https://img.shields.io/badge/GitHub-backslashxx-blue?style=flat-square&logo=github)](https://github.com/backslashxx) |
