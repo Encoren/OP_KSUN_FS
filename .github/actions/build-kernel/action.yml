@@ -1,5 +1,5 @@
-name: 'Build OnePlus Kernel with SukiSU Ultra'
-description: 'Build OnePlus Kernel with SukiSU Ultra (Nova) and SUSFS'
+name: 'Build OnePlus Kernel with FinaSU'
+description: 'Build OnePlus Kernel with FinaSU and SUSFS'
 
 inputs:
   op_config_json:
@@ -11,10 +11,10 @@ inputs:
     required: true
     type: choice
     options:
-      - SUKISU
+      - FINASU
       - KSU
   ksu_branch_or_hash:
-    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type; SUKISU = builtin)'
+    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type; FINASU = latest release)'
     required: false
     type: string
     default: ""
@@ -338,8 +338,8 @@ runs:
         elif [[ "$ksu_mode" != "lkm" && "$ksu_mode" != "builtin" ]]; then
           errors+=("Input 'ksu_mode' must be 'lkm' or 'builtin'. Got: '$ksu_mode'")
         fi
-        if [ "${{ inputs.ksu_type }}" = "SUKISU" ] && [ "$ksu_mode" = "lkm" ]; then
-          echo "::warning::SukiSU Ultra is built in-tree (builtin) with SUSFS. Switching ksu_mode to 'builtin'..."
+        if [ "${{ inputs.ksu_type }}" = "FINASU" ] && [ "$ksu_mode" = "lkm" ]; then
+          echo "::warning::FinaSU is built in-tree (builtin) with SUSFS. Switching ksu_mode to 'builtin'..."
           ksu_mode="builtin"
         fi
         if [ "${{ env.OP_SUSFS }}" = "true" ] && [ "$ksu_mode" = "lkm" ]; then
@@ -1019,71 +1019,51 @@ runs:
         sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
         echo "::endgroup::"
 
-    - name: Add SukiSU Ultra
+    - name: Add FinaSU
       shell: bash
-      if: ${{ inputs.ksu_type == 'SUKISU' }}
+      if: ${{ inputs.ksu_type == 'FINASU' }}
       run: |
         set -euo pipefail
-        echo "::group::Add SukiSU Ultra (builtin)"
+        echo "::group::Add FinaSU (built-in, SUSFS Inline hooks)"
         cd "$KERNEL_PLATFORM_FOLDER"
 
-        # builtin branch = in-tree SukiSU Ultra with integrated SUSFS support
         KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
-        [ -z "$KSU_INPUT" ] && KSU_INPUT="builtin"
-        echo "Adding SukiSU Ultra ref: $KSU_INPUT"
-        curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "$KSU_INPUT"
+        [ -z "$KSU_INPUT" ] && KSU_INPUT="master"
+        echo "Adding FinaSU ref: $KSU_INPUT"
 
-        # Locate the cloned SukiSU repo through the drivers/kernelsu symlink created by setup.sh
-        KSU_KERNEL_DIR=""
-        for d in common/drivers/kernelsu drivers/kernelsu; do
-          if [ -e "$d" ]; then KSU_KERNEL_DIR=$(readlink -f "$d"); break; fi
-        done
-        if [ -z "$KSU_KERNEL_DIR" ] || [ ! -d "$KSU_KERNEL_DIR" ]; then
-          echo "::error::SukiSU Ultra setup failed: drivers/kernelsu was not created"
-          exit 1
-        fi
-        KSU_REPO_DIR=$(git -C "$KSU_KERNEL_DIR" rev-parse --show-toplevel)
-        echo "SukiSU Ultra repo: $KSU_REPO_DIR"
-        # setup.sh's clone is shallow/partial: a pinned SHA cannot be checked out there
-        # ("unable to read tree") and it silently stays on the default branch.
-        # Replace it with a full clone at the same path (the drivers/kernelsu symlink keeps working).
-        echo "Re-cloning SukiSU Ultra with full history..."
-        cd "$KERNEL_PLATFORM_FOLDER"
-        # Background `git gc` from setup.sh can make `rm -rf` fail ("Directory not empty"):
-        # move the old clone away instead of deleting it in place.
-        trash="${RUNNER_TEMP:-/tmp}/ksu-old-$$"
-        mv "$KSU_REPO_DIR" "$trash" 2>/dev/null || rm -rf "$KSU_REPO_DIR" 2>/dev/null || true
-        rm -rf "$trash" 2>/dev/null || true
-        [ -e "$KSU_REPO_DIR" ] && { echo "::error::Cannot remove old SukiSU clone $KSU_REPO_DIR"; exit 1; }
+        # Full clone next to the kernel tree (releases/tags and history are needed for the version)
+        FINASU_DIR="$KERNEL_PLATFORM_FOLDER/FinaSU"
+        rm -rf "$FINASU_DIR"
         cloned=false
         for attempt in 1 2 3; do
-          if git clone --quiet "https://github.com/SukiSU-Ultra/SukiSU-Ultra" "$KSU_REPO_DIR"; then
+          if git clone --quiet "https://github.com/LyraVoid/FinaSU" "$FINASU_DIR"; then
             cloned=true; break
           fi
           echo "::warning::git clone failed (attempt $attempt/3), retrying..."
-          rm -rf "$KSU_REPO_DIR"; sleep 5
+          rm -rf "$FINASU_DIR"; sleep 5
         done
         if [ "$cloned" != "true" ]; then
-          echo "::error::Failed to clone SukiSU Ultra"
+          echo "::error::Failed to clone FinaSU"
           exit 1
         fi
-        cd "$KSU_REPO_DIR"
+        cd "$FINASU_DIR"
         if ! git checkout -q -f "$KSU_INPUT"; then
-          echo "::error::Cannot check out SukiSU Ultra ref '$KSU_INPUT'. Branches: $(git branch -r | tr -d ' ' | tr '\n' ' ')"
+          echo "::error::Cannot check out FinaSU ref '$KSU_INPUT'. Tags: $(git tag --sort=-creatordate | head -5 | tr '\n' ' ')"
           exit 1
         fi
-        if [ -f .gitmodules ]; then
-          git submodule update --init --recursive 2>/dev/null || true
+        if [[ "$KSU_INPUT" =~ ^[0-9a-f]{40}$ ]] && [ "$(git rev-parse HEAD)" != "$KSU_INPUT" ]; then
+          echo "::error::FinaSU checkout mismatch: wanted $KSU_INPUT, got $(git rev-parse HEAD)"
+          exit 1
         fi
-        if [ ! -d "$KSU_REPO_DIR/kernel" ]; then
-          echo "::error::SukiSU Ultra clone has no kernel/ directory (ref: $KSU_INPUT)"
+        if [ ! -f kernel/Kbuild ] && [ ! -f kernel/Makefile ]; then
+          echo "::error::FinaSU kernel/ has no Kbuild/Makefile (ref: $KSU_INPUT)"
           exit 1
         fi
 
-        # Volume-key safe mode: behave like upstream KernelSU (only while booting).
-        # In this in-tree (manual hook) build the volume-key counter never stops, so three volume
-        # presses in the running system put the manager into safe mode. The patch gates the function
-        # that really counts the keys (found by its log text) with a "boot completed" flag.
+        # Hook backend selection exists since FinaSU v1.4.x
+        HAS_INLINE=false
+        if grep -rqs "KSU_HOOK_SUSFS_INLINE" kernel/Kconfig kernel/*/Kconfig 2>/dev/null; then HAS_INLINE=true; fi
+
         python3 - << 'PYEOF'
         import re, pathlib
 
@@ -1157,44 +1137,64 @@ runs:
             f.write_text(t)
         PYEOF
 
-        # Verify we really got SukiSU (and the requested ref)
-        if ! git remote get-url origin | grep -qi "SukiSU"; then
-          echo "::error::Cloned repository is not SukiSU Ultra: $(git remote get-url origin)"
-          exit 1
+        # ---- Link the FinaSU kernel directory into the driver tree (same layout as KernelSU setup.sh) ----
+        cd "$KERNEL_PLATFORM_FOLDER"
+        DRIVERS_DIR="$COMMON_KERNEL_FOLDER/drivers"
+        [ -d "$DRIVERS_DIR" ] || { echo "::error::drivers directory not found: $DRIVERS_DIR"; exit 1; }
+        rm -rf "$DRIVERS_DIR/kernelsu"
+        ln -sfn "$(realpath --relative-to="$DRIVERS_DIR" "$FINASU_DIR/kernel")" "$DRIVERS_DIR/kernelsu"
+        if ! grep -q "kernelsu" "$DRIVERS_DIR/Makefile"; then
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVERS_DIR/Makefile"
         fi
-        if [[ "$KSU_INPUT" =~ ^[0-9a-f]{40}$ ]] && [ "$(git rev-parse HEAD)" != "$KSU_INPUT" ]; then
-          echo "::error::SukiSU Ultra checkout mismatch: wanted $KSU_INPUT, got $(git rev-parse HEAD)"
-          exit 1
+        if ! grep -q 'drivers/kernelsu/Kconfig' "$DRIVERS_DIR/Kconfig"; then
+          python3 - "$DRIVERS_DIR/Kconfig" << 'PYEOF2'
+        import sys, re
+        f = sys.argv[1]
+        t = open(f).read()
+        i = t.rfind("endmenu")
+        if i < 0:
+            sys.exit("no endmenu in " + f)
+        t = t[:i] + 'source "drivers/kernelsu/Kconfig"\n' + t[i:]
+        open(f, "w").write(t)
+        PYEOF2
         fi
+        [ -e "$DRIVERS_DIR/kernelsu/Kbuild" ] || [ -e "$DRIVERS_DIR/kernelsu/Makefile" ] || { echo "::error::drivers/kernelsu link is broken"; exit 1; }
 
-        # Display version (commit count + base). Try to read the base from the project's Makefile.
+        # ---- Version (display only: commit count + base, base is read from the Kbuild when possible) ----
+        cd "$FINASU_DIR"
         COMMITS_COUNT=$(git rev-list --count HEAD)
-        BASE_VERSION=$(grep -oP 'KSU_GIT_VERSION\)?\s*\+\s*\K[0-9]{4,6}' kernel/Makefile kernel/Kbuild 2>/dev/null | head -n1 || true)
-        BASE_VERSION=${BASE_VERSION:-10700}
+        BASE_VERSION=$(grep -rhoP 'KSU_GIT_VERSION\)?\s*\+\s*\K[0-9]{4,6}' kernel/Kbuild kernel/Makefile 2>/dev/null | head -n1 || true)
+        BASE_VERSION=${BASE_VERSION:-30000}
         KSU_VERSION=$(expr "$COMMITS_COUNT" + "$BASE_VERSION")
-
         KSU_COMMIT_SHA=$(git rev-parse HEAD)
         echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
-        echo "KSU_REPO_DIR=$KSU_REPO_DIR" >> $GITHUB_ENV
+        echo "KSU_REPO_DIR=$FINASU_DIR" >> $GITHUB_ENV
         echo "NEED_HOOKS=false" >> $GITHUB_ENV
 
         cd "$KERNEL_PLATFORM_FOLDER"
-        echo "Add SukiSU Ultra Configuration Settings (builtin + SUSFS inline hooks)"
-        printf '%s\n' \
-          'CONFIG_KSU=y' \
-          'CONFIG_KSU_KPROBES_HOOK=n' \
-          'CONFIG_KSU_MANUAL_HOOK=y' \
-          'CONFIG_MODULES=y' \
-          'CONFIG_MODVERSIONS=y' \
-          'CONFIG_KALLSYMS=y' \
-          'CONFIG_KALLSYMS_ALL=y' \
-          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        echo "Add FinaSU Configuration Settings (built-in + SUSFS)"
+        {
+          printf '%s\n' \
+            'CONFIG_KSU=y' \
+            'CONFIG_KSU_SUSFS=y' \
+            'CONFIG_MODULES=y' \
+            'CONFIG_KALLSYMS=y' \
+            'CONFIG_KALLSYMS_ALL=y'
+          if [ "$HAS_INLINE" = "true" ]; then
+            # SUSFS kernel patch inlines the ksu_handle_* calls: use the Inline backend, never both backends
+            printf '%s\n' \
+              'CONFIG_KSU_HOOK_SUSFS_INLINE=y' \
+              '# CONFIG_KSU_HOOK_TRACEPOINT is not set'
+          else
+            echo "::warning::This FinaSU ref has no SUSFS Inline hook backend; using its default hooks"
+          fi
+        } >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
 
-        echo "SUKISU" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "FINASU" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
-        echo "SukiSU Ultra Version: $KSU_VERSION"
-        echo "✅ SukiSU Ultra added (commit: ${KSU_COMMIT_SHA:0:8})"
+        echo "FinaSU Version: $KSU_VERSION"
+        echo "✅ FinaSU added (ref: $KSU_INPUT, commit: ${KSU_COMMIT_SHA:0:8}, inline hooks: $HAS_INLINE)"
         echo "::endgroup::"
 
     - name: Add KernelSU
@@ -1268,7 +1268,7 @@ runs:
         fi
         echo "✅ Verified SUSFS kernel patch exists: $target_patch"
 
-        if [ "${KSUMODE:-lkm}" != "lkm" ] && [ "${{ inputs.ksu_type }}" != "SUKISU" ]; then
+        if [ "${KSUMODE:-lkm}" != "lkm" ] && [ "${{ inputs.ksu_type }}" != "FINASU" ]; then
           ksu_patch="$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
           if [ ! -f "$ksu_patch" ]; then
             echo "::error::SUSFS KernelSU patch not found: $ksu_patch"
@@ -1311,8 +1311,8 @@ runs:
           echo "NEED_HOOKS=false" >> $GITHUB_ENV
         fi
         
-        if [ "${{ inputs.ksu_type }}" = "SUKISU" ]; then
-          echo "ℹ️ SukiSU Ultra (builtin) has SUSFS integrated: KernelSU-side SUSFS patch skipped (SUSFS $susfs_version)."
+        if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
+          echo "ℹ️ FinaSU (built-in) has SUSFS integrated: KernelSU-side SUSFS patch skipped (SUSFS $susfs_version)."
         elif [ "${KSUMODE:-lkm}" != "lkm" ]; then
           case "$susfs_version" in
             "v1.5.8")
@@ -2801,9 +2801,9 @@ runs:
           echo "Kernel Uname: ${{ env.KERNEL_UNAME }}"
           echo "Build User: ${{ env.BUILD_USER }}"
           echo "Build Host: ${{ env.BUILD_HOST }}"
-          if [ "${{ inputs.ksu_type }}" = "SUKISU" ]; then
-            echo "SukiSU Ultra Version: ${KSUVER:-unknown}"
-            echo "SukiSU Ultra commit SHA: ${KSU_SHA:-unknown}"
+          if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
+            echo "FinaSU Version: ${KSUVER:-unknown}"
+            echo "FinaSU commit SHA: ${KSU_SHA:-unknown}"
           else
             echo "KSU Version: ${KSUVER:-unknown}"
             echo "KSU commit SHA: ${KSU_SHA:-unknown}"
@@ -2856,15 +2856,15 @@ runs:
           echo "| **KernelSU Mode** | \`${KSUMODE:-lkm}\` |"
           echo "| **Build User** | ${{ env.BUILD_USER }} |"
           echo "| **Build Host** | ${{ env.BUILD_HOST }} |"
-          if [ "${{ inputs.ksu_type }}" = "SUKISU" ]; then
-            echo "| **SukiSU Ultra Version** | ${KSUVER:-unknown} |"
+          if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
+            echo "| **FinaSU Version** | ${KSUVER:-unknown} |"
           else
             echo "| **KSU Version** | ${KSUVER:-unknown} |"
           fi
           
           if [ "$KSU_SHA" != "unknown" ]; then
-            if [ "${{ inputs.ksu_type }}" = "SUKISU" ]; then
-              echo "| **SukiSU Ultra Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/SukiSU-Ultra/SukiSU-Ultra/commit/$KSU_SHA) |"
+            if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
+              echo "| **FinaSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/LyraVoid/FinaSU/commit/$KSU_SHA) |"
             else
               echo "| **KSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/tiann/KernelSU/commit/$KSU_SHA) |"
             fi
