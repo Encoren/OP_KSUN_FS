@@ -1636,12 +1636,26 @@ runs:
 
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
 
-        # Some SUSFS commits use `p` in scripts/kallsyms.c without declaring it (HOSTCC error:
-        # "use of undeclared identifier 'p'"). Declare it in the loop; harmless if it is already declared.
+        # Some SUSFS patch versions use `p` in scripts/kallsyms.c without declaring it (HOSTCC error:
+        # "use of undeclared identifier 'p'"), others already declare it ("redefinition of 'p'").
+        # Declare it in the loop only when the enclosing function does not declare it yet.
         KALLSYMS_C="$COMMON_KERNEL_FOLDER/scripts/kallsyms.c"
         if [ -f "$KALLSYMS_C" ] && grep -q 'for (p = ksu_susfs_prefixes;' "$KALLSYMS_C"; then
-          sed -i 's/for (p = ksu_susfs_prefixes;/for (const char * const *p = ksu_susfs_prefixes;/' "$KALLSYMS_C"
-          echo "🔧 Fixed undeclared 'p' in scripts/kallsyms.c (SUSFS hide-symbols hunk)"
+          python3 - "$KALLSYMS_C" << 'PYEOF4'
+        import re, sys
+        f = sys.argv[1]
+        t = open(f).read()
+        m = re.search(r"for \(p = ksu_susfs_prefixes;", t)
+        head = t[:m.start()]
+        fn = head.rfind("\n}\n")
+        head = head[fn + 1:] if fn >= 0 else head
+        if re.search(r"(?m)^\s*(?:const\s+)?char\s+(?:const\s+)?\*+\s*(?:const\s+)?\*?\s*p\s*[;=]", head):
+            print("scripts/kallsyms.c already declares 'p': nothing to fix")
+        else:
+            t = t[:m.start()] + "for (const char * const *p = ksu_susfs_prefixes;" + t[m.end():]
+            open(f, "w").write(t)
+            print("Fixed undeclared 'p' in scripts/kallsyms.c (SUSFS hide-symbols hunk)")
+        PYEOF4
         fi
 
         echo "✅ SUSFS patches applied"
