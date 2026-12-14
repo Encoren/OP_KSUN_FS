@@ -1,5 +1,5 @@
-name: 'Build OnePlus Kernel with FinaSU'
-description: 'Build OnePlus Kernel with FinaSU and SUSFS'
+name: 'Build OnePlus Kernel with KernelSU (FinaSU / KernelSU Next)'
+description: 'Build OnePlus Kernel with FinaSU or KernelSU Next and SUSFS'
 
 inputs:
   op_config_json:
@@ -12,9 +12,10 @@ inputs:
     type: choice
     options:
       - FINASU
+      - KSUN
       - KSU
   ksu_branch_or_hash:
-    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type; FINASU = latest release)'
+    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type; FINASU = latest release, KSUN = dev)'
     required: false
     type: string
     default: ""
@@ -125,10 +126,17 @@ runs:
         set -euo pipefail
         echo '${{ inputs.op_config_json }}' > /tmp/config.json
         jq -r 'to_entries[] | "OP_\(.key | ascii_upcase)=\(.value)"' /tmp/config.json >> "$GITHUB_ENV"
-        # SUSFS is always applied in-tree (auto-latest, resolved by the workflow)
-        echo "OP_SUSFS=true" >> "$GITHUB_ENV"
-        echo "SUSVER=unknown" >> "$GITHUB_ENV"
-        echo "Parsed config (SUSFS enabled, in-tree):"
+        if [ "${{ inputs.ksu_type }}" = "KSUN" ] && [ "${{ inputs.ksu_mode }}" = "lkm" ]; then
+          # KernelSU Next in LKM mode: SUSFS is handled by the KSUN Manager, no in-tree SUSFS patching
+          echo "OP_SUSFS=false" >> "$GITHUB_ENV"
+          echo "SUSVER=LKM" >> "$GITHUB_ENV"
+          echo "Parsed config (SUSFS LKM mode - in-tree SUSFS patching disabled):"
+        else
+          # SUSFS is applied in-tree (auto-latest, resolved by the workflow)
+          echo "OP_SUSFS=true" >> "$GITHUB_ENV"
+          echo "SUSVER=unknown" >> "$GITHUB_ENV"
+          echo "Parsed config (SUSFS enabled, in-tree):"
+        fi
         jq '.' /tmp/config.json
 
     - name: Validate Inputs
@@ -1017,6 +1025,170 @@ runs:
         cd "$KERNEL_PLATFORM_FOLDER"
         rm -f common/android/abi_gki_protected_exports_* || true
         sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
+        echo "::endgroup::"
+
+    - name: Add KernelSU Next
+      shell: bash
+      if: ${{ inputs.ksu_type == 'KSUN' }}
+      run: |
+        set -euo pipefail
+        echo "::group::Add KernelSU Next"
+        cd "$KERNEL_PLATFORM_FOLDER"
+
+        if [ "${KSUMODE:-lkm}" = "lkm" ]; then
+          echo "Setting up KernelSU Next in LKM (Loadable Kernel Module) mode..."
+          
+          echo "Ensuring GKI loadable module support in defconfig"
+          printf '%s\n' \
+            'CONFIG_MODULES=y' \
+            'CONFIG_MODVERSIONS=y' \
+            'CONFIG_KALLSYMS=y' \
+            'CONFIG_KALLSYMS_ALL=y' \
+            'CONFIG_KPROBES=y' \
+            'CONFIG_HAVE_KPROBES=y' \
+            >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          echo "NEED_HOOKS=false" >> $GITHUB_ENV
+
+          AUTH_HEADER=()
+          if [ -n "${{ inputs.github_token }}" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${{ inputs.github_token }}")
+          fi
+
+          echo "Querying latest KernelSU-Next release assets..."
+          RELEASE_JSON=$(curl -sSL "${AUTH_HEADER[@]}" https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest 2>/dev/null || true)
+          REL_TAG=$(echo "$RELEASE_JSON" | jq -r .tag_name 2>/dev/null || true)
+          if [ -z "$REL_TAG" ] || [ "$REL_TAG" = "null" ]; then
+            echo "::warning::Authenticated GitHub API request failed or rate-limited. Trying unauthenticated..."
+            RELEASE_JSON=$(curl -sSL https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest 2>/dev/null || true)
+            REL_TAG=$(echo "$RELEASE_JSON" | jq -r .tag_name 2>/dev/null || true)
+          fi
+          if [ -z "$REL_TAG" ] || [ "$REL_TAG" = "null" ]; then
+            REL_TAG="v3.4.2"
+          fi
+          echo "Using KernelSU-Next Release: $REL_TAG"
+
+          TARGET_KMI="${OP_ANDROID_VERSION}-${OP_KERNEL_VERSION}"
+          echo "Target KMI: $TARGET_KMI"
+
+          KSU_LKM_URL=$(echo "$RELEASE_JSON" | jq -r --arg kmi "$TARGET_KMI" '.assets[] | select(.name == ("aarch64_" + $kmi + "_kernelsu.ko")) | .browser_download_url' 2>/dev/null | head -n 1 || true)
+          SUSFS_LKM_URL=$(echo "$RELEASE_JSON" | jq -r --arg kmi "$TARGET_KMI" '.assets[] | select(.name == ($kmi + "_susfs_guard_lkm.ko")) | .browser_download_url' 2>/dev/null | head -n 1 || true)
+          KSUD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "ksud-aarch64-linux-android") | .browser_download_url' 2>/dev/null | head -n 1 || true)
+
+          if [ -z "$KSU_LKM_URL" ] || [ "$KSU_LKM_URL" = "null" ]; then
+            KSU_LKM_URL="https://github.com/KernelSU-Next/KernelSU-Next/releases/download/${REL_TAG}/aarch64_${TARGET_KMI}_kernelsu.ko"
+          fi
+          if [ -z "$SUSFS_LKM_URL" ] || [ "$SUSFS_LKM_URL" = "null" ]; then
+            SUSFS_LKM_URL="https://github.com/KernelSU-Next/KernelSU-Next/releases/download/${REL_TAG}/${TARGET_KMI}_susfs_guard_lkm.ko"
+          fi
+          if [ -z "$KSUD_URL" ] || [ "$KSUD_URL" = "null" ]; then
+            KSUD_URL="https://github.com/KernelSU-Next/KernelSU-Next/releases/download/${REL_TAG}/ksud-aarch64-linux-android"
+          fi
+
+          echo "Downloading KSUN LKM ($KSU_LKM_URL)..."
+          curl -sSL -o "$LKM_FOLDER/kernelsu.ko" "$KSU_LKM_URL" || true
+          if [ ! -s "$LKM_FOLDER/kernelsu.ko" ]; then
+            echo "::warning::Direct download failed, trying generic KMI fallback matching $OP_KERNEL_VERSION..."
+            FALLBACK_KSU_URL=$(echo "$RELEASE_JSON" | jq -r --arg kver "$OP_KERNEL_VERSION" '.assets[] | select(.name | (startswith("aarch64_") and endswith("_kernelsu.ko") and contains($kver))) | .browser_download_url' 2>/dev/null | head -n 1 || true)
+            if [ -n "$FALLBACK_KSU_URL" ] && [ "$FALLBACK_KSU_URL" != "null" ]; then
+              curl -sSL -o "$LKM_FOLDER/kernelsu.ko" "$FALLBACK_KSU_URL" || true
+            fi
+          fi
+
+          if [ -s "$LKM_FOLDER/kernelsu.ko" ]; then
+            echo "✅ kernelsu.ko downloaded ($(stat -c%s "$LKM_FOLDER/kernelsu.ko") bytes)"
+          else
+            echo "::error::Failed to download kernelsu.ko for KMI $TARGET_KMI"
+            exit 1
+          fi
+
+          echo "Downloading SUSFS Guard LKM ($SUSFS_LKM_URL)..."
+          curl -sSL -o "$LKM_FOLDER/susfs_guard_lkm.ko" "$SUSFS_LKM_URL" || true
+          if [ -s "$LKM_FOLDER/susfs_guard_lkm.ko" ]; then
+            echo "✅ susfs_guard_lkm.ko downloaded ($(stat -c%s "$LKM_FOLDER/susfs_guard_lkm.ko") bytes)"
+          else
+            echo "ℹ️ No dedicated susfs_guard_lkm.ko asset for $TARGET_KMI (using integrated KSUN driver)"
+            rm -f "$LKM_FOLDER/susfs_guard_lkm.ko"
+          fi
+
+          echo "Downloading ksud CLI tool ($KSUD_URL)..."
+          curl -sSL -o "$LKM_FOLDER/ksud" "$KSUD_URL" || true
+          chmod +x "$LKM_FOLDER/ksud" 2>/dev/null || true
+          if [ -s "$LKM_FOLDER/ksud" ]; then
+            echo "✅ ksud downloaded ($(stat -c%s "$LKM_FOLDER/ksud") bytes)"
+          else
+            echo "::error::Failed to download ksud tool"
+            exit 1
+          fi
+
+          echo "KSUN" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+          echo "${REL_TAG} (LKM)" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+          echo "KSUVER=${REL_TAG} (LKM)" >> $GITHUB_ENV
+          echo "KSU_COMMIT_SHA=${REL_TAG}" >> $GITHUB_ENV
+          echo "KernelSU Next Version: ${REL_TAG} (LKM)"
+          echo "✅ KernelSU Next LKM acquired"
+        else
+          echo "Adding KernelSU Next (Legacy Built-in)..."
+          KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
+          if [ -z "$KSU_INPUT" ]; then
+            curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -
+          else
+            curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "$KSU_INPUT"
+          fi
+          git submodule update --init --recursive
+          cd KernelSU-Next/kernel
+          
+          COMMITS_COUNT=$(/usr/bin/git rev-list --count HEAD)
+          
+          if [ $COMMITS_COUNT -lt 2684 ]; then
+            BASE_VERSION=10200
+          else
+            BASE_VERSION=30000
+          fi
+          
+          KSU_VERSION=$(expr $COMMITS_COUNT "+" $BASE_VERSION)
+          sed -i "s/DKSU_VERSION=11998/DKSU_VERSION=${KSU_VERSION}/" Makefile 2>/dev/null || true
+          if [ -f Kbuild ]; then
+            echo "ccflags-y += -DKSU_VERSION=${KSU_VERSION} -DKSU_VERSION_OVERRIDE=${KSU_VERSION}" >> Kbuild
+          fi
+          
+          if [ -f ksu.c ]; then
+            sed -i 's/#if defined(CONFIG_STACKPROTECTOR) && (defined(CONFIG_ARM64) && !defined(CONFIG_STACKPROTECTOR_PER_TASK))/#if 0/' ksu.c
+          fi
+          
+          if [[ "$KSU_VERSION" -gt 33095 ]] && [[ "${{ env.KERNEL_VER }}" == "6.12" ]]; then
+            sed -i 's|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include|ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include -I$(KSU_KERNEL_DIR)/include/uapi|' Kbuild
+            sed -i 's|$(src)|$(abspath $(src))|' Kbuild
+            sed -i 's|$(srctree)/$(src)|$(abspath $(srctree)/$(src))|' Kbuild
+          fi
+          
+          if [ "$KSU_VERSION" -lt 12884 ]; then
+            echo "NEED_HOOKS=true" >> $GITHUB_ENV
+          else
+            echo "NEED_HOOKS=false" >> $GITHUB_ENV
+          fi
+          
+          cd ..
+          KSU_COMMIT_SHA=$(git rev-parse HEAD)
+          echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
+          
+          echo "Add KSUN Configuration Settings (Built-in KSUN + SUSFS LKM Support)"
+          printf '%s\n' \
+            'CONFIG_KSU=y' \
+            'CONFIG_KSU_KPROBES_HOOK=n' \
+            'CONFIG_MODULES=y' \
+            'CONFIG_MODVERSIONS=y' \
+            'CONFIG_KALLSYMS=y' \
+            'CONFIG_KALLSYMS_ALL=y' \
+            'CONFIG_KPROBES=y' \
+            'CONFIG_HAVE_KPROBES=y' \
+            >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          
+          echo "KSUN" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+          echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+          echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+          echo "KernelSU Next Version: $KSU_VERSION"
+          echo "✅ KernelSU Next added (commit: ${KSU_COMMIT_SHA:0:8})"
+        fi
         echo "::endgroup::"
 
     - name: Add FinaSU
@@ -2920,6 +3092,9 @@ runs:
           if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
             echo "FinaSU Version: ${KSUVER:-unknown}"
             echo "FinaSU commit SHA: ${KSU_SHA:-unknown}"
+          elif [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
+            echo "KSUN Version: ${KSUVER:-unknown}"
+            echo "KSUN commit SHA: ${KSU_SHA:-unknown}"
           else
             echo "KSU Version: ${KSUVER:-unknown}"
             echo "KSU commit SHA: ${KSU_SHA:-unknown}"
@@ -2974,6 +3149,8 @@ runs:
           echo "| **Build Host** | ${{ env.BUILD_HOST }} |"
           if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
             echo "| **FinaSU Version** | ${KSUVER:-unknown} |"
+          elif [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
+            echo "| **KSUN Version** | ${KSUVER:-unknown} |"
           else
             echo "| **KSU Version** | ${KSUVER:-unknown} |"
           fi
@@ -2981,6 +3158,8 @@ runs:
           if [ "$KSU_SHA" != "unknown" ]; then
             if [ "${{ inputs.ksu_type }}" = "FINASU" ]; then
               echo "| **FinaSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/LyraVoid/FinaSU/commit/$KSU_SHA) |"
+            elif [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
+              echo "| **KSUN Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/KernelSU-Next/KernelSU-Next/commit/$KSU_SHA) |"
             else
               echo "| **KSU Commit** | [\`${KSU_SHA:0:8}\`](https://github.com/tiann/KernelSU/commit/$KSU_SHA) |"
             fi
