@@ -103,13 +103,21 @@ on:
           - android15-6.6
           - android16-6.12
         default: All
+      ksu_variant:
+        description: 'Root solution to build (FinaSU or KernelSU Next)'
+        required: true
+        type: choice
+        options:
+          - FinaSU
+          - KernelSU Next
+        default: FinaSU
       ksu_options:
-        description: 'FinaSU build json. Leave EMPTY for auto (latest FinaSU release). Optional pin: [{"type":"finasu","hash":"<branch|tag|sha>"}]'
+        description: 'Advanced (optional): JSON override of ksu_variant, e.g. [{"type":"finasu","hash":"latest"}] or [{"type":"ksun","hash":"dev"}]. Leave EMPTY to use ksu_variant'
         required: false
         type: string
         default: ''
       ksu_mode:
-        description: 'KernelSU Integration Mode (builtin = In-tree FinaSU with auto-latest SUSFS [Recommended], lkm = Modular LKM)'
+        description: 'KernelSU Integration Mode (builtin = In-tree with auto-latest SUSFS [Recommended]; lkm = Modular LKM, KernelSU Next only - FinaSU is always built-in)'
         required: true
         type: choice
         options:
@@ -200,12 +208,14 @@ jobs:
       susfs_hash_android16_6_12: ${{ steps.set-matrix.outputs.susfs_hash_android16_6_12 }}
       ksu_resolved_hash:    ${{ steps.set-matrix.outputs.ksu_resolved_hash }}
       ksu_resolved_ref:     ${{ steps.set-matrix.outputs.ksu_resolved_ref }}
+      ksu_label:            ${{ steps.set-matrix.outputs.ksu_label }}
       ksu_options_normalized: ${{ steps.set-matrix.outputs.ksu_options_normalized }}
       susfs_base_version: ${{ steps.set-matrix.outputs.susfs_base_version }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_HTTP_TIMEOUT: 600
       KSU_OPTIONS_INPUT: ${{ github.event.inputs.ksu_options }}
+      KSU_VARIANT_INPUT: ${{ github.event.inputs.ksu_variant }}
     steps:
       - name: 📥 Checkout Code (to access configs/)
         uses: actions/checkout@v6
@@ -223,12 +233,17 @@ jobs:
           
           input="${{ github.event.inputs.op_model }}"
           ksu_options_raw="$KSU_OPTIONS_INPUT"
-          # Empty / "auto" -> latest FinaSU release
+          # Empty / "auto" -> use the ksu_variant choice (FinaSU = latest release, KernelSU Next = dev)
           if [ -z "$(echo "$ksu_options_raw" | tr -d '[:space:]')" ] || [ "${ksu_options_raw,,}" = "auto" ] || [ "${ksu_options_raw,,}" = "latest" ]; then
-            echo "ℹ️  ksu_options is empty -> auto: latest FinaSU release"
-            ksu_options_raw='[{"type":"finasu","hash":"latest"}]'
+            if [ "${KSU_VARIANT_INPUT:-FinaSU}" = "KernelSU Next" ]; then
+              echo "ℹ️  ksu_options is empty -> ksu_variant: KernelSU Next (dev)"
+              ksu_options_raw='[{"type":"ksun","hash":"dev"}]'
+            else
+              echo "ℹ️  ksu_options is empty -> ksu_variant: FinaSU (latest release)"
+              ksu_options_raw='[{"type":"finasu","hash":"latest"}]'
+            fi
           fi
-          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then (.type |= ascii_upcase) | (if .type != "FINASU" then error("Unsupported type \(.type): only FINASU is supported") else . end) | (if (.hash == null or .hash == "" or .hash == "builtin") then .hash = "latest" else . end) else error("No type found") end)' 2>&1); then
+          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then (.type |= ascii_upcase) | (if (.type == "FINASU" or .type == "KSUN") then . else error("Unsupported type \(.type): use FINASU or KSUN") end) | (if (.hash == null or .hash == "" or .hash == "builtin" or (.type == "KSUN" and .hash == "latest")) then .hash = (if .type == "FINASU" then "latest" else "dev" end) else . end) else error("No type found") end)' 2>&1); then
             echo "::error::ksu_options validation failed: $ksu_options_normalized"
             exit 1
           fi
@@ -331,12 +346,19 @@ jobs:
           ksu_type=$(echo "$ksu_options_normalized" | jq -r '.[0].type')
           ksu_ref=$(echo "$ksu_options_normalized" | jq -r '.[0].hash')
           
-          # FinaSU upstream
-          KSU_REPO_OWNER="LyraVoid"
-          KSU_REPO_NAME="FinaSU"
+          if [ "$ksu_type" = "KSUN" ]; then
+            KSU_REPO_OWNER="KernelSU-Next"
+            KSU_REPO_NAME="KernelSU-Next"
+            ksu_label="KernelSU Next"
+          else
+            KSU_REPO_OWNER="LyraVoid"
+            KSU_REPO_NAME="FinaSU"
+            ksu_label="FinaSU"
+          fi
+          echo "ksu_label=$ksu_label" >> "$GITHUB_OUTPUT"
 
-          # "latest" -> newest FinaSU release tag (kernel and manager stay in sync); fall back to master
-          if [ "$ksu_ref" = "latest" ]; then
+          # FinaSU "latest" -> newest release tag (kernel and manager stay in sync); fall back to master
+          if [ "$ksu_type" = "FINASU" ] && [ "$ksu_ref" = "latest" ]; then
             latest_tag=""
             for attempt in 1 2 3; do
               latest_tag=$(gh api "repos/${KSU_REPO_OWNER}/${KSU_REPO_NAME}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
@@ -505,12 +527,13 @@ jobs:
           ksu_ref="${{ fromJSON(steps.set-matrix.outputs.ksu_options_normalized)[0].hash }}"
           
           ksu_display=""
-          if [ "$ksu_type" = "FINASU" ]; then
-            if [[ "$ksu_ref" =~ ^[0-9a-f]{40}$ ]]; then
-              ksu_display+="📌 FinaSU, \`$ksu_ref\`"
-            else
-              ksu_display+="🔄 FinaSU, \`${{ steps.set-matrix.outputs.ksu_resolved_ref }}\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
-            fi
+          ksu_name="${{ steps.set-matrix.outputs.ksu_label }}"
+          if [[ "$ksu_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            ksu_display+="📌 $ksu_name, \`$ksu_ref\`"
+          elif [ "$ksu_type" = "FINASU" ]; then
+            ksu_display+="🔄 $ksu_name, \`${{ steps.set-matrix.outputs.ksu_resolved_ref }}\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
+          else
+            ksu_display+="🔀 $ksu_name, \`$ksu_ref\` (\`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
           fi
           
           build_ts_input="${{ inputs.build_timestamp }}"
@@ -562,7 +585,7 @@ jobs:
           done
           
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "> **💡 Note:** FinaSU and SUSFS versions are resolved to the latest available at run time, before builds start." >> $GITHUB_STEP_SUMMARY
+          echo "> **💡 Note:** KernelSU and SUSFS versions are resolved to the latest available at run time, before builds start." >> $GITHUB_STEP_SUMMARY
           
           # Add OOS restriction note for android-kernel filters
           if [[ "${{ inputs.op_model }}" == android*-*.* ]]; then
@@ -802,7 +825,7 @@ jobs:
       REPO_NAME: ${{ github.event.repository.name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SUSFS_BASE_VERSION: ${{ needs.set-op-model.outputs.susfs_base_version }}
-      RELEASE_NAME: 'OnePlus Kernels With FinaSU & SUSFS ${{ needs.set-op-model.outputs.susfs_base_version }}'
+      RELEASE_NAME: ${{ format('OnePlus Kernels With {0} & SUSFS {1}', needs.set-op-model.outputs.ksu_label, needs.set-op-model.outputs.susfs_base_version) }}
     steps:
       - name: 📥 Checkout code
         uses: actions/checkout@v6
@@ -968,12 +991,23 @@ jobs:
           PYEOF
 
       - name: 📥 Download FinaSU Manager
+        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'FINASU' }}
         continue-on-error: true
         run: |
           mkdir -p ./downloaded-artifacts
           gh release download --repo LyraVoid/FinaSU \
             --pattern '*.apk' --dir ./downloaded-artifacts --clobber \
             || echo "::warning::Could not download FinaSU manager APK"
+
+      - name: Download KSUN Manager
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'KSUN' }}
+        continue-on-error: true
+        with:
+          ksu-type: ksun
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-op-model.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 📋 List Downloaded Artifacts
         run: |
@@ -1024,6 +1058,15 @@ jobs:
           ksu_type="${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type }}"
           ksu_ref="${{ needs.set-op-model.outputs.ksu_resolved_ref }}"
           ksu_resolved_hash="${{ needs.set-op-model.outputs.ksu_resolved_hash }}"
+
+          # Names/links used in the release notes
+          if [ "$ksu_type" = "KSUN" ]; then
+            KSU_NAME="KernelSU Next"; KSU_TYPING="KernelSU-Next"; KSU_REPO="KernelSU-Next/KernelSU-Next"
+            KSU_DESC="Next-generation kernel-level root solution"; KSU_AUTHOR="rifsxd"; KSU_BADGE="rifsxd"
+          else
+            KSU_NAME="FinaSU"; KSU_TYPING="FinaSU"; KSU_REPO="LyraVoid/FinaSU"
+            KSU_DESC="KernelSU-based root solution with built-in FolkZygisk, Sui and SUSFS support"; KSU_AUTHOR="LyraVoid"; KSU_BADGE="FinaSU"
+          fi
           
           OPTIMIZE_LEVEL="${{ inputs.optimize_level }}"
           MLGO="${{ inputs.mlgo }}"
@@ -1051,7 +1094,7 @@ jobs:
 
           cat << EOF > release_notes.md
           <div align="center">
-            <img src="https://readme-typing-svg.herokuapp.com?font=Fira+Code&weight=500&size=20&duration=3000&pause=1000&color=00FF99&center=true&vCenter=true&width=600&lines=FinaSU+%2B+SUSFS+Release;Built+for+OnePlus+GKI+devices;Version+${NEW_TAG};Maintained+by+sakfi" alt="Typing SVG" />
+            <img src="https://readme-typing-svg.herokuapp.com?font=Fira+Code&weight=500&size=20&duration=3000&pause=1000&color=00FF99&center=true&vCenter=true&width=600&lines=${KSU_TYPING}+%2B+SUSFS+Release;Built+for+OnePlus+GKI+devices;Version+${NEW_TAG};Maintained+by+sakfi" alt="Typing SVG" />
           </div>
           
           <div align="center">
@@ -1136,8 +1179,8 @@ jobs:
           
           | Component | Version/Setting |
           |-----------|----------------|
-          | **FinaSU Ref** | \`${ksu_ref} (${ksu_resolved_hash:0:7})\` |
-          | **FinaSU Version** | \`$ksu_ver_global\` |
+          | **${KSU_NAME} Ref** | \`${ksu_ref} (${ksu_resolved_hash:0:7})\` |
+          | **${KSU_NAME} Version** | \`$ksu_ver_global\` |
           | **SUSFS Version** | \`$SUSFS_BASE_VERSION\` |
           | **Optimization Level** | \`$OPTIMIZE_LEVEL\` |
           | **MLGO** | \`$MLGO\` |
@@ -1162,7 +1205,7 @@ jobs:
           
           | 🏷️ Feature | 📝 Description |
           |:---|:---|
-          | 🔐 **FinaSU** | KernelSU-based root solution with built-in FolkZygisk, Sui and SUSFS support |
+          | 🔐 **${KSU_NAME}** | ${KSU_DESC} |
           | 🥷 **SUSFS** | Advanced root hiding with Magic Mount support |
           | 💻 **Droidspaces** | SYSVIPC support for multi-instance app environments |
           | 🔃 **NTSync** | Fast wine synchronization primitives for emulation |
@@ -1193,8 +1236,8 @@ jobs:
           ## 📱 Manager Applications
           
           ### Official Manager
-          - **FinaSU Manager** (APK attached to this release when available)  
-            → [GitHub](https://github.com/LyraVoid/FinaSU)
+          - **${KSU_NAME} Manager** (APK attached to this release when available)  
+            → [GitHub](https://github.com/${KSU_REPO})
           
           ### SusFS Module
           - **KSU SUSFS Module** (Required for SUSFS features)  
@@ -1220,7 +1263,7 @@ jobs:
           1. Download the appropriate ZIP for your device from the Assets below.
           2. Flash the ZIP file using [Kernel Flasher](https://github.com/fatalcoder524/KernelFlasher) or [Horizon Kernel Flasher](https://github.com/libxzr/HorizonKernelFlasher).
           3. Reboot system.
-          4. Install the FinaSU Manager.
+          4. Install the ${KSU_NAME} Manager.
           5. Install SUSFS module from manager.
           
           ---
@@ -1268,7 +1311,7 @@ jobs:
           |:---:|:---:|:---:|
           | **Original Repository** | fatalcoder524 | [![GitHub](https://img.shields.io/badge/GitHub-fatalcoder524-blue?style=flat-square&logo=github)](https://github.com/fatalcoder524) |
           | **KernelSU** | tiann | [![GitHub](https://img.shields.io/badge/GitHub-tiann-blue?style=flat-square&logo=github)](https://github.com/tiann/KernelSU) |
-          | **FinaSU** | LyraVoid | [![GitHub](https://img.shields.io/badge/GitHub-FinaSU-blue?style=flat-square&logo=github)](https://github.com/LyraVoid/FinaSU) |
+          | **${KSU_NAME}** | ${KSU_AUTHOR} | [![GitHub](https://img.shields.io/badge/GitHub-${KSU_BADGE}-blue?style=flat-square&logo=github)](https://github.com/${KSU_REPO}) |
           | **SUSFS** | simonpunk | [![GitLab](https://img.shields.io/badge/GitLab-simonpunk-orange?style=flat-square&logo=gitlab)](https://gitlab.com/simonpunk/susfs4ksu.git) |
           | **SUSFS Module** | sidex15 | [![GitHub](https://img.shields.io/badge/GitHub-sidex15-blue?style=flat-square&logo=github)](https://github.com/sidex15) |
           | **Optimization Patches** | backslashxx | [![GitHub](https://img.shields.io/badge/GitHub-backslashxx-blue?style=flat-square&logo=github)](https://github.com/backslashxx) |
